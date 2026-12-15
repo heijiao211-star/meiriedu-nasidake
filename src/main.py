@@ -33,6 +33,7 @@ CONFIG_PATH = ROOT / "config" / "settings.json"
 STATE_PATH = ROOT / "state" / "last_snapshot.json"
 REPORT_PATH = ROOT / "reports" / "latest-report.html"
 BEIJING = ZoneInfo("Asia/Shanghai")
+PUSH_CONTENT_LIMIT = 18_500
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -544,7 +545,7 @@ def group_for_display(states: list[FundState]) -> list[tuple[str, list[FundState
     )
 
 
-def build_message_html(
+def build_full_message_html(
     states: list[FundState], changes: list[Change], now: datetime, *, is_digest: bool, initial: bool
 ) -> tuple[str, str]:
     grouped = group_for_display(states)
@@ -566,13 +567,13 @@ def build_message_html(
                 f'<div style="margin-top:3px;color:#72819a;font-size:12px;">{html.escape(change.code)} · {html.escape(change_label(change))}</div>'
                 "</td></tr>"
             )
-            for change in changes[:12]
+            for change in changes
         )
-        more = "" if len(changes) <= 12 else f'<div style="color:#657690;font-size:12px;margin-top:8px;">另有 {len(changes) - 12} 项变动，详见完整清单</div>'
+
         change_block = (
             '<div style="margin:18px 0 14px;padding:15px 16px;border:1px solid #d8e4fb;background:#f6f9ff;border-radius:12px;">'
             '<div style="font-size:13px;font-weight:800;color:#2c5499;letter-spacing:.2px;">本次变化</div>'
-            f'<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:4px;border-collapse:collapse;">{rows}</table>{more}</div>'
+            f'<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:4px;border-collapse:collapse;">{rows}</table></div>'
         )
     table_rows: list[str] = []
     for display_name, members in grouped:
@@ -631,57 +632,106 @@ def build_message_html(
     </div>
   </div>
 </div>'''
-    if len(message) > 18_500:
-        message = build_compact_message_html(states, changes, now)
     return title, message
 
 
-def build_compact_message_html(states: list[FundState], changes: list[Change], now: datetime) -> str:
-    """当完整视觉卡片过长时，换用保留全量信息的紧凑版。"""
+def build_push_messages(
+    states: list[FundState], changes: list[Change], now: datetime, *, is_digest: bool, initial: bool
+) -> list[tuple[str, str]]:
+    """保留完整卡片；过长时先紧凑排版，再按完整行分卷。"""
+    title, full = build_full_message_html(states, changes, now, is_digest=is_digest, initial=initial)
+    if len(full) <= PUSH_CONTENT_LIMIT:
+        return [(title, full)]
+
     grouped = group_for_display(states)
     counts = {key: sum(item.status == key for item in states) for key in STATUS_META}
-    reference_counts = {
-        "consistent": sum(item.reference_status != "unknown" and item.reference_status == item.status for item in states),
-        "conflict": sum(has_reference_conflict(item) for item in states),
-        "unknown": sum(item.reference_status == "unknown" for item in states),
-    }
-    change_text = "；".join(f"{change.name}：{change_label(change)}" for change in changes[:6])
-    change_block = (
-        f'<div style="margin:10px 0;padding:8px 10px;background:#f3f7ff;color:#36558f;font-size:12px;line-height:18px;border-radius:7px;">变化：{html.escape(change_text)}</div>'
-        if change_text
-        else ""
-    )
-    rows: list[str] = []
-    for display_name, members in grouped:
+    consistent = sum(item.reference_status != "unknown" and item.reference_status == item.status for item in states)
+    conflict = sum(has_reference_conflict(item) for item in states)
+    unknown = sum(item.reference_status == "unknown" for item in states)
+    summary = f'开放 {counts["open"]} · 限额 {counts["limited"]} · 暂停 {counts["suspended"]} · 待核验 {counts["unknown"]}'
+    date = now.strftime("%Y年%m月%d日 %H:%M")
+    change_rows = [
+        '<tr><td><b>' + html.escape(change.name) + '</b><br>'
+        + html.escape(change.code) + '</td><td>' + html.escape(change_label(change)) + '</td></tr>'
+        for change in changes
+    ]
+    fund_rows = []
+    for name, members in grouped:
         item = members[0]
         codes = "、".join(member.code for member in members)
-        label = STATUS_META.get(item.status, STATUS_META["unknown"])[0]
-        rows.append(
-            '<tr><td style="padding:8px 5px 8px 0;border-bottom:1px solid #edf0f4;vertical-align:top;">'
-            f'<b style="font-size:12px;color:#1b2942;">{html.escape(display_name)}</b><br>'
-            f'<span style="font-size:10px;color:#7d899d;">{html.escape(codes)} · 天天基金 · {html.escape(reference_label(item))}</span>'
-            '</td><td style="padding:8px 0;border-bottom:1px solid #edf0f4;text-align:right;vertical-align:top;white-space:nowrap;">'
-            f'<b style="font-size:11px;color:#40516e;">{label}</b><br>'
-            f'<span style="font-size:11px;color:#172844;">定投支持 {html.escape(item.dca_status)}<br>天天基金单日申购 {html.escape(display_limit(item))}</span>'
-            '</td></tr>'
+        notes = "；".join(sorted({member.note for member in members if member.note}))
+        label, color, _ = STATUS_META.get(item.status, STATUS_META["unknown"])
+        note = f'<br><small>{html.escape(notes)}</small>' if notes else ""
+        fund_rows.append(
+            '<tr><td><b>' + html.escape(name) + '</b><br><small>'
+            + html.escape(f"{len(members)} 份额 · {codes} · {item.channel} · {reference_label(item)}")
+            + '</small>' + note + f'</td><td><b style="color:{color}">{label}</b><br>'
+            + '定投支持：' + html.escape(item.dca_status) + '<br>单日申购 <b>'
+            + html.escape(display_limit(item)) + '</b></td></tr>'
         )
-    summary = f'开放 {counts["open"]} · 限额 {counts["limited"]} · 暂停 {counts["suspended"]} · 待核验 {counts["unknown"]}'
-    message = f'''<div style="max-width:680px;margin:0 auto;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;color:#1b2942;">
-  <div style="padding:18px;background:#182f5d;color:#fff;border-radius:12px 12px 0 0;">
-    <div style="font-size:17px;font-weight:800;">纳指100｜天天基金渠道实况</div>
-    <div style="margin-top:6px;font-size:11px;color:#c8d7fb;">{now.strftime("%Y年%m月%d日 %H:%M")}（北京时间） · 仅代表天天基金</div>
-  </div>
-  <div style="padding:13px;border:1px solid #e3e8f0;border-top:0;border-radius:0 0 12px 12px;">
-    <div style="padding:8px 10px;background:#f5f7fa;border-radius:8px;font-size:12px;color:#516078;">{summary}</div>
-    <div style="margin-top:7px;color:#718199;font-size:10px;">公告核验：一致 {reference_counts["consistent"]} · 差异 {reference_counts["conflict"]} · 待核验 {reference_counts["unknown"]}</div>
-    {change_block}
-    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin-top:8px;border-collapse:collapse;">{''.join(rows)}</table>
-    <div style="margin-top:10px;color:#8a95a5;font-size:10px;line-height:16px;">主状态和单日申购上限均来自天天基金；定投支持不等于支付宝/蚂蚁基金等平台的单期定投额度。公告只作交叉核验，不覆盖渠道结论；暂停时不显示任何可买额度。本消息不构成投资建议。</div>
-  </div>
-</div>'''
-    if len(message) > 18_500:
-        raise RuntimeError("紧凑版推送仍超过安全长度；请缩小基金范围")
-    return message
+
+    def table(heading: str, left: str, right: str, rows: list[str]) -> str:
+        if not rows:
+            return ""
+        banded = "".join(
+            row.replace("<tr>", '<tr bgcolor="#f4f7fb">', 1) if i % 2 else row
+            for i, row in enumerate(rows)
+        )
+        return (
+            f'<h3 style="font-size:14px;color:#254883;margin:16px 0 6px">{heading}</h3>'
+            '<table width="100%" cellpadding="8" cellspacing="0" style="font-size:12px;line-height:1.5;border-collapse:collapse;overflow-wrap:anywhere">'
+            f'<thead style="background:#edf3fa;color:#254883"><tr><th align="left">{left}</th>'
+            f'<th align="left">{right}</th></tr></thead><tbody>{banded}</tbody></table>'
+        )
+
+    def render(change_part: list[str], fund_part: list[str], page: str = "") -> str:
+        return f'''<div style="max-width:680px;margin:auto;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;color:#18243a">
+<div style="padding:18px;background:#182f5d;background:linear-gradient(135deg,#101a31,#254883);color:#fff;border-radius:12px 12px 0 0">
+<small style="letter-spacing:.8px;color:#d2dfff">NASDAQ-100 · PUBLIC DISTRIBUTOR MONITOR</small><br>
+<strong style="font-size:18px">纳指100｜天天基金渠道实况</strong><br>
+<small>{date}（北京时间） · 仅代表天天基金{page}</small></div>
+<div style="padding:12px;border:1px solid #e3e8f0;border-radius:0 0 12px 12px">
+<div style="padding:8px;background:#f4f7fc;border-radius:8px"><b>{summary}</b><br>
+<small>公告交叉核验：一致 {consistent} · 有差异 {conflict} · 待核验 {unknown}</small></div>
+{table("本次变化", "基金 / 代码", "变动", change_part)}
+{table("完整清单", "基金 / 已核验渠道", "申购 / 定投 / 单日上限", fund_part)}
+<p style="font-size:11px;color:#60718a">定投支持的基金优先，按天天基金单日申购上限从高到低排列；无限额排最前。主状态和金额来自天天基金公开交易详情页。该金额不是支付宝/蚂蚁基金、理财通或其他平台的单期定投额度。公告只作交叉核验，不覆盖渠道结论；暂停申购时显示“—”。实际下单以所在平台页面为准。本消息不构成投资建议。</p>
+</div></div>'''
+
+    dense = render(change_rows, fund_rows)
+    if len(dense) <= PUSH_CONTENT_LIMIT:
+        return [(title, dense)]
+
+    # 预留分页标签空间；只移动完整行，不切 HTML，也不丢失基金或变动。
+    pages: list[tuple[list[str], list[str]]] = []
+    page_changes: list[str] = []
+    page_funds: list[str] = []
+    reserve = " · 第 9999999999/9999999999 页"
+    for is_change, row in [(True, r) for r in change_rows] + [(False, r) for r in fund_rows]:
+        target = page_changes if is_change else page_funds
+        target.append(row)
+        if len(render(page_changes, page_funds, reserve)) <= PUSH_CONTENT_LIMIT:
+            continue
+        target.pop()
+        if page_changes or page_funds:
+            pages.append((page_changes, page_funds))
+        page_changes, page_funds = ([row], []) if is_change else ([], [row])
+        if len(render(page_changes, page_funds, reserve)) > PUSH_CONTENT_LIMIT:
+            raise RuntimeError("单条基金或变动记录超过推送安全长度；本次未发送，未改动基金范围")
+    if page_changes or page_funds:
+        pages.append((page_changes, page_funds))
+    return [
+        (f"{title}（{i}/{len(pages)}）", render(c, f, f" · 第 {i}/{len(pages)} 页"))
+        for i, (c, f) in enumerate(pages, 1)
+    ]
+
+
+def build_message_html(
+    states: list[FundState], changes: list[Change], now: datetime, *, is_digest: bool, initial: bool
+) -> tuple[str, str]:
+    """预览展示实际待发卡片，分页时把所有分卷依次记录在同一文件。"""
+    parts = build_push_messages(states, changes, now, is_digest=is_digest, initial=initial)
+    return parts[0][0], "<hr>".join(body for _, body in parts)
 
 
 def send_pushplus(title: str, content: str, token: str) -> None:
@@ -756,7 +806,8 @@ def run(*, dry_run: bool, force_digest: bool) -> int:
     is_digest = force_digest or stored.get("last_digest_date") != now.date().isoformat()
     should_push = initial or is_digest or bool(changes)
     display_changes = [] if initial else changes
-    title, message = build_message_html(current, display_changes, now, is_digest=is_digest, initial=initial)
+    parts = build_push_messages(current, display_changes, now, is_digest=is_digest, initial=initial)
+    message = "<hr>".join(body for _, body in parts)
     REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
     REPORT_PATH.write_text(message, encoding="utf-8")
 
@@ -764,8 +815,9 @@ def run(*, dry_run: bool, force_digest: bool) -> int:
         token = os.getenv("PUSHPLUS_TOKEN", "").strip()
         if not token:
             raise RuntimeError("需要 GitHub Secret：PUSHPLUS_TOKEN；本次没有发送推送")
-        send_pushplus(title, message, token)
-        logging.info("PushPlus 推送成功：%s", title)
+        for title, body in parts:
+            send_pushplus(title, body, token)
+            logging.info("PushPlus 已接受：%s（%s 字符）", title, len(body))
     elif should_push:
         logging.info("试运行：已生成推送预览，但未发送")
     else:
@@ -793,7 +845,20 @@ def render_saved_preview() -> int:
     states = [deserialise_state(item) for item in stored.get("funds", [])]
     if not states:
         raise RuntimeError("没有可预览的历史状态，请先成功运行一次采集")
-    _title, message = build_message_html(states, [], datetime.now(BEIJING), is_digest=True, initial=False)
+    snapshot_times: list[datetime] = []
+    for state in states:
+        try:
+            when = datetime.fromisoformat(state.checked_at)
+        except ValueError:
+            continue
+        if when.tzinfo is not None:
+            snapshot_times.append(when.astimezone(BEIJING))
+    checked = max(snapshot_times, default=None)
+    _title, message = build_message_html(states, [], checked or datetime.now(BEIJING), is_digest=True, initial=False)
+    warning = "离线样式预览 · 使用历史快照，不代表当前申购状态"
+    if checked is None:
+        warning += " · 快照时间未知，卡片时间为预览生成时间"
+    message = '<p style="text-align:center;color:#516078;font-size:12px">' + warning + '</p>' + message
     REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
     REPORT_PATH.write_text(message, encoding="utf-8")
     logging.info("已生成离线预览：%s（%s 个字符）", REPORT_PATH, len(message))
